@@ -152,7 +152,7 @@ rnacola autorun -i sample.zarr -o ./out \
 
 Outputs land under `./out`: `pair.result.tsv`, `communities.tsv`, `community_summary.tsv`, `community/`, `local_enrichment.tsv` + `local_heatmap.png` (when `--gene-loc` is given), and `go/` + `go_summary.tsv` (when `--email` is given).
 
-**tutorial**
+### 3.2 API Tutorial
 
 RNAcola can be used either through the command line or through its Python API, both covering the same analysis steps. Worked examples of both routes, with code and figures, are provided in the tutorials:
 - [MERFISH tutorial](https://rnacola.readthedocs.io/en/latest/tutorials/merfish.html)
