@@ -1,40 +1,43 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""RNAcola v4 integrated command line.
+"""RNAcola v6 integrated command line.
 
-Three changes compared with v3:
+What changed in v6:
 
-1. **New ``check``**: read the input (SpatialData zarr / h5ad / TSV / CSV),
-   print its keys and columns, and directly suggest values for
-   ``--points-table``, ``--gene-col``, ``--x-col``, ``--y-col``,
-   ``--celltype-col``.
-2. **``clscore`` accepts two input kinds**: it can still read the original
-   TSV/CSV, and can now read a SpatialData zarr directory directly. For zarr
-   you must give ``--points-table`` and the column names; if cell types live
-   in ``tables``' ``obs``, backfill them with ``--celltype-table`` +
-   ``--celltype-obs-col``.
-3. **All ``--gene-col`` etc. flags are kept**: key names in both zarr and TSV
-   vary by platform, so users must specify them explicitly; ``check`` merely
-   helps find out what to fill in.
+1. **``community`` now also does the subcellular-region enrichment.** The old
+   ``local-annotate`` step was folded in: pass ``--gene-loc`` and the Fisher
+   enrichment runs right after the communities are written, so one command
+   produces ``communities.tsv``, ``community_summary.tsv`` and
+   ``local_enrichment.tsv`` + heatmap.
+2. **``go-annotate`` is renamed to ``annotate``.** Same behaviour (DAVID GO
+   enrichment per community), shorter name.
+3. **``run`` is renamed to ``autorun``.** Same three-stage pipeline
+   (clscore -> community -> annotate), clearer name.
+4. **The C binary only implements ``clscore``.** Everything else is Python.
+   ``rnacola clscore`` still prefers ``release/rnacola-c`` for the heavy
+   inner loop and falls back to ``script/cal_clscore.py``.
+5. **``lscore`` was removed.** Single-cell localization scoring is no longer
+   part of the CLI.
+6. **``annotate`` maps gene names through a GTF instead of a mapping table.**
+   ``--gtf`` replaces ``--ensg-map``: the ``gene_name -> gene_id`` pairs are
+   read from the GTF's ``gene`` feature lines, version suffixes are stripped,
+   and the resulting Ensembl ids are what gets submitted to DAVID.
 
 Subcommands::
 
-    rnacola check            # input metadata inspection (new)
+    rnacola check            # input metadata inspection
     rnacola clscore          # Stage 1: TSV or zarr -> colocalization TSV
-    rnacola community        # Stage 2-1: Leiden community detection
-    rnacola go-annotate      # Stage 2-2: DAVID GO functional enrichment
-    rnacola local-annotate   # Stage 2-3: subcellular region enrichment
-    rnacola lscore           # optional: single-cell localization scoring
-    rnacola run              # chain clscore -> community -> go -> local
-
-This version is **pure Python** with no C code.
+    rnacola community        # Stage 2: Leiden communities + region enrichment
+    rnacola annotate         # Stage 3: DAVID GO functional enrichment (via --gtf)
+    rnacola autorun          # chain clscore -> community -> annotate
+    rnacola gui              # web interface
 
 Typical usage::
 
     # 0. First see what is inside the zarr
     rnacola check --input sample.zarr
 
-    # 1. Run Stage 1 following check's suggestions
+    # 1. Stage 1 following check's suggestions
     rnacola clscore -i sample.zarr -o pair.result.tsv \\
         --points-table transcripts \\
         --gene-col feature_name --x-col x --y-col y \\
@@ -43,19 +46,27 @@ Typical usage::
         --celltype-table table --celltype-obs-col cell_type \\
         --drop-cell-ids UNASSIGNED
 
-    # 2. The rest is the same as v3
-    rnacola community -i pair.result.tsv -o ./out
-    rnacola go-annotate -c ./out/communities.tsv -o ./out --email you@example.com
-    rnacola local-annotate -c ./out/communities.tsv --gene-loc gene_loc.csv -o ./out
+    # 2. Communities, and optionally region enrichment in the same run
+    rnacola community -i pair.result.tsv -o ./out --gene-loc gene_loc.csv
+
+    # 3. GO enrichment (gene names are mapped to Ensembl ids through the GTF)
+    rnacola annotate -c ./out/communities.tsv -o ./out --email you@example.com \\
+        --gtf gencode.v37.annotation.gtf
+
+    # Or the whole chain in one command
+    rnacola autorun -i sample.zarr -o ./out --email you@example.com \\
+        --gene-loc gene_loc.csv
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import logging
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -75,7 +86,9 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CLSCORE_SCRIPT = PACKAGE_ROOT / "script" / "cal_clscore.py"
 DEFAULT_RELEASE_DIR = PACKAGE_ROOT / "release"
 
-DEFAULT_ENSG_MAP = "/mnt/dfc_data2/project/linyusen/database/02_hg/hg38/ensg_gene"
+DEFAULT_GTF = (
+    "/mnt/dfc_data2/project/linyusen/database/02_hg/hg38/gencode.v37.annotation.gtf"
+)
 
 GENE_LOC_METADATA_COLUMNS = {"gene", "types", "count", "evidence_source"}
 
@@ -189,13 +202,13 @@ def load_rnacola(require_david: bool = False):
             from suds.client import Client as _SudsClient  # noqa: F401
         except ImportError as exc:
             LOGGER.error(
-                "go-annotate requires suds-py3; please run: pip install suds-py3"
+                "annotate requires suds-py3; please run: pip install suds-py3"
             )
             raise SystemExit(2) from exc
 
         if not getattr(_SudsClient, "__module__", "").startswith("suds"):
             LOGGER.error(
-                "go-annotate requires suds-py3; please run: pip install suds-py3"
+                "annotate requires suds-py3; please run: pip install suds-py3"
             )
             raise SystemExit(2)
 
@@ -447,48 +460,91 @@ def prepare_stage1_input(
 # ---------------------------------------------------------------------
 
 
+def _python_clscore_prefix(clscore_script: str | os.PathLike | None) -> list[str]:
+    script = Path(clscore_script) if clscore_script else DEFAULT_CLSCORE_SCRIPT
+    if not script.exists():
+        LOGGER.error(
+            "cannot find the Stage 1 Python implementation: %s (use --clscore-script to specify)",
+            script,
+        )
+        raise SystemExit(2)
+    return [sys.executable, str(script)]
+
+
+def _c_clscore_candidates(release_dir: str | os.PathLike | None) -> tuple[Path, list[Path]]:
+    directory = Path(release_dir) if release_dir else DEFAULT_RELEASE_DIR
+    system = platform.system().lower()
+    if system == "windows":
+        names = ["rnacola-c.exe", "clscore.exe"]
+    else:
+        names = [
+            "rnacola-c",
+            "rnacola-c-x86_64-unknown-linux-musl",
+            "rnacola-c-x86_64-unknown-linux-gnu",
+            "clscore-x86_64-unknown-linux-musl",
+            "clscore-x86_64-unknown-linux-gnu",
+            "clscore",
+        ]
+    return directory, [directory / name for name in names]
+
+
+def _c_clscore_prefix(candidate: Path) -> list[str]:
+    """Build the command prefix for a C binary.
+
+    ``rnacola-c`` is the unified multi-command entry point, so it needs the
+    ``clscore`` subcommand; the legacy standalone ``clscore`` binaries do not.
+    """
+    if candidate.name.startswith("rnacola-c"):
+        return [str(candidate), "clscore"]
+    return [str(candidate)]
+
+
 def resolve_clscore_executable(
     backend: str,
     *,
     clscore_script: str | os.PathLike | None,
     release_dir: str | os.PathLike | None = None,
 ) -> list[str]:
-    """Determine the invocation prefix for Stage 1."""
-    if backend == "python":
-        script = Path(clscore_script) if clscore_script else DEFAULT_CLSCORE_SCRIPT
-        if not script.exists():
-            LOGGER.error(
-                "cannot find the Stage 1 Python implementation: %s (use --clscore-script to specify)",
-                script,
-            )
-            raise SystemExit(2)
-        return [sys.executable, str(script)]
+    """Determine the invocation prefix for Stage 1.
 
-    directory = Path(release_dir) if release_dir else DEFAULT_RELEASE_DIR
+    ``backend`` is one of ``"auto"``, ``"c"`` or ``"python"``.  ``"auto"``
+    prefers the bundled C binary (``release/rnacola-c``) when present and
+    falls back to the Python implementation otherwise.
+    """
+    backend = str(backend or "auto").strip().lower()
+    if backend not in ("auto", "c", "python"):
+        LOGGER.error("unknown backend: %s (choose from auto, c, python)", backend)
+        raise SystemExit(2)
+
+    if backend == "python":
+        return _python_clscore_prefix(clscore_script)
+
+    directory, candidates = _c_clscore_candidates(release_dir)
     system = platform.system().lower()
 
-    if system == "windows":
-        candidates = [directory / "clscore.exe"]
-    else:
-        candidates = [
-            directory / "clscore-x86_64-unknown-linux-musl",
-            directory / "clscore-x86_64-unknown-linux-gnu",
-            directory / "clscore",
-        ]
-
     for candidate in candidates:
-        if candidate.exists():
+        if candidate.is_file():
             if system != "windows":
-                candidate.chmod(candidate.stat().st_mode | 0o111)
-            return [str(candidate)]
+                try:
+                    candidate.chmod(candidate.stat().st_mode | 0o111)
+                except OSError:
+                    pass
+            return _c_clscore_prefix(candidate)
 
-    LOGGER.error(
-        "no usable C binary found under %s; tried: %s. "
-        "v4 is a pure Python version; please use --backend python.",
+    if backend == "c":
+        LOGGER.error(
+            "no usable C binary found under %s; tried: %s. "
+            "Build it with `make` (produces bin/rnacola-c) or use --backend python.",
+            directory,
+            [path.name for path in candidates],
+        )
+        raise SystemExit(2)
+
+    LOGGER.info(
+        "no bundled C binary under %s; falling back to the Python implementation",
         directory,
-        [path.name for path in candidates],
     )
-    raise SystemExit(2)
+    return _python_clscore_prefix(clscore_script)
 
 
 def build_clscore_command(args: argparse.Namespace, input_path: Path) -> list[str]:
@@ -498,6 +554,7 @@ def build_clscore_command(args: argparse.Namespace, input_path: Path) -> list[st
         clscore_script=args.clscore_script,
         release_dir=args.release_dir,
     )
+    args.resolved_backend = "python" if prefix[0] == sys.executable else "c"
 
     command: list[str] = [
         *prefix,
@@ -598,9 +655,10 @@ def cmd_clscore(args: argparse.Namespace) -> int:
         LOGGER.info("intermediate file kept: %s", kept)
 
     command = build_clscore_command(args, stage_input)
+    resolved_backend = getattr(args, "resolved_backend", args.backend)
 
     LOGGER.info("equivalent command: %s", " ".join(command))
-    LOGGER.info("starting Stage 1 computation (backend=%s)...", args.backend)
+    LOGGER.info("starting Stage 1 computation (backend=%s)...", resolved_backend)
 
     try:
         completed = subprocess.run(command, check=False)
@@ -848,38 +906,115 @@ def cmd_community(args: argparse.Namespace) -> int:
         len(communities),
         summary_path,
     )
+
+    # v6: region enrichment is part of this command, no separate step
+    gene_loc = getattr(args, "gene_loc", None)
+    if not gene_loc:
+        LOGGER.info(
+            "no --gene-loc given; skipping subcellular-region enrichment. "
+            "Pass --gene-loc gene_loc.csv to run it in the same command."
+        )
+        return 0
+
+    LOGGER.info("=== region enrichment: communities x subcellular regions ===")
+    status = run_region_enrichment(communities, args, outdir)
+    if status != 0:
+        LOGGER.error("region enrichment failed with exit code %d.", status)
+        return status
+
+    LOGGER.info("community + region enrichment finished; results in %s", outdir)
     return 0
 
 
 # ---------------------------------------------------------------------
-# ENSG mapping
+# GTF -> gene name / gene id mapping
 # ---------------------------------------------------------------------
 
 
-def load_ensg_map(path: str | os.PathLike) -> tuple[dict[str, str], dict[str, str]]:
-    """Parse the ``ensg_gene`` mapping file (``ENSG00000223972.5"DDX11L1`` format)."""
+GTF_ATTRIBUTE_PATTERN = re.compile(r'(\S+)\s+"([^"]*)"')
+
+
+def _parse_gtf_attributes(attribute_field: str) -> dict[str, str]:
+    """Parse the 9th GTF column (``gene_id "ENSG00000223972.5"; gene_name "DDX11L1";``)."""
+    return {
+        key: value
+        for key, value in GTF_ATTRIBUTE_PATTERN.findall(attribute_field)
+    }
+
+
+def load_gtf_map(path: str | os.PathLike) -> dict[str, str]:
+    """Build a ``gene_name -> Ensembl gene id`` map from a GTF/GFF annotation file.
+
+    Only ``gene`` feature lines are read, so each gene contributes exactly one
+    record regardless of how many transcripts/exons it has. The version suffix
+    (``ENSG00000223972.5`` -> ``ENSG00000223972``) is stripped because DAVID
+    expects unversioned Ensembl ids.
+
+    Args:
+        path: Path to a ``.gtf`` / ``.gtf.gz`` / ``.gff`` / ``.gff3`` annotation.
+
+    Returns:
+        Mapping from gene symbol (``gene_name``) to unversioned Ensembl id.
+
+    Raises:
+        ValueError: The file is missing, unreadable, or has no usable records.
+    """
     source = Path(path)
     if not source.exists():
-        raise ValueError(f"ENSG mapping file does not exist: {source}")
+        raise ValueError(f"GTF annotation file does not exist: {source}")
 
     gene_to_ensg: dict[str, str] = {}
-    ensg_to_gene: dict[str, str] = {}
+    skipped_no_name = 0
+    skipped_no_id = 0
+    n_gene_lines = 0
 
-    with source.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            row = line.strip("\n").split('"')
-            if len(row) < 2:
-                continue
+    opener = gzip.open if source.suffix.lower() == ".gz" else open
+    try:
+        with opener(source, "rt", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if not line or line.startswith("#"):
+                    continue
 
-            ensg = row[0].split(".")[0].strip()
-            gene = row[1].strip()
-            if not ensg or not gene:
-                continue
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) < 9:
+                    continue
+                if fields[2] != "gene":
+                    continue
 
-            gene_to_ensg[gene] = ensg
-            ensg_to_gene[ensg] = gene
+                n_gene_lines += 1
+                attributes = _parse_gtf_attributes(fields[8])
 
-    return gene_to_ensg, ensg_to_gene
+                gene_name = attributes.get("gene_name") or attributes.get("Name")
+                gene_id = attributes.get("gene_id") or attributes.get("ID")
+
+                if not gene_name:
+                    skipped_no_name += 1
+                    continue
+                if not gene_id:
+                    skipped_no_id += 1
+                    continue
+
+                # Strip the version suffix: ENSG00000223972.5 -> ENSG00000223972
+                gene_to_ensg[gene_name] = gene_id.split(".")[0].strip()
+    except OSError as exc:
+        raise ValueError(f"cannot read GTF annotation file {source}: {exc}") from exc
+
+    if not gene_to_ensg:
+        raise ValueError(
+            f"no gene_name -> gene_id records could be extracted from {source} "
+            f"({n_gene_lines} gene lines seen, {skipped_no_name} without gene_name, "
+            f"{skipped_no_id} without gene_id). "
+            f"Make sure this is a gene-annotation GTF/GFF."
+        )
+
+    LOGGER.debug(
+        "GTF parse: %d gene lines, %d usable records, %d without gene_name, %d without gene_id",
+        n_gene_lines,
+        len(gene_to_ensg),
+        skipped_no_name,
+        skipped_no_id,
+    )
+    return gene_to_ensg
 
 
 def _select_communities(
@@ -924,7 +1059,7 @@ def _select_communities(
 
 
 # ---------------------------------------------------------------------
-# Subcommand C: go-annotate
+# Subcommand C: annotate (DAVID GO enrichment)
 # ---------------------------------------------------------------------
 
 
@@ -943,12 +1078,12 @@ def _read_gene_list(path: str | os.PathLike) -> list[str]:
     return genes
 
 
-def cmd_go_annotate(args: argparse.Namespace) -> int:
-    """Run ``rnacola go-annotate``: DAVID GO enrichment on community genes."""
+def cmd_annotate(args: argparse.Namespace) -> int:
+    """Run ``rnacola annotate``: DAVID GO enrichment on community genes."""
     import pandas as pd
 
     if not args.email:
-        LOGGER.error("go-annotate requires --email (your registered DAVID email).")
+        LOGGER.error("annotate requires --email (your registered DAVID email).")
         return 2
 
     RNAcola, _ = load_rnacola(require_david=True)
@@ -981,14 +1116,18 @@ def cmd_go_annotate(args: argparse.Namespace) -> int:
         LOGGER.error("no communities to analyze.")
         return 1
 
-    # 2. symbol -> ENSG
+    # 2. gene name -> Ensembl gene id (read from the GTF)
     try:
-        gene_to_ensg, _ = load_ensg_map(args.ensg_map)
+        gene_to_ensg = load_gtf_map(args.gtf)
     except ValueError as exc:
         LOGGER.error("%s", exc)
         return 2
 
-    LOGGER.info("loaded ENSG mapping table with %d records (%s)", len(gene_to_ensg), args.ensg_map)
+    LOGGER.info(
+        "built gene_name -> Ensembl id map with %d records from %s",
+        len(gene_to_ensg),
+        args.gtf,
+    )
 
     outdir = Path(args.outdir)
     go_dir = outdir / "go"
@@ -1028,7 +1167,7 @@ def cmd_go_annotate(args: argparse.Namespace) -> int:
         }
 
         if not ensg_list:
-            row["error"] = "no ENSG to submit (all genes unmapped)"
+            row["error"] = "no Ensembl id to submit (all gene names unmapped in the GTF)"
             LOGGER.warning("community %s skipped: %s", community_id, row["error"])
             summary_rows.append(row)
             continue
@@ -1112,24 +1251,34 @@ def cmd_go_annotate(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------
-# Subcommand D: local-annotate
+# Region enrichment (part of `community` in v6)
 # ---------------------------------------------------------------------
 
 
-def cmd_local_annotate(args: argparse.Namespace) -> int:
-    """Run ``rnacola local-annotate``: Fisher enrichment of communities x subcellular regions."""
+def run_region_enrichment(
+    communities: Mapping[Any, Iterable[str]],
+    args: argparse.Namespace,
+    outdir: Path,
+) -> int:
+    """Fisher enrichment of communities x subcellular regions.
+
+    Called by :func:`cmd_community` when ``--gene-loc`` is given. Writes
+    ``local_enrichment.tsv`` plus ``local_heatmap.png`` into ``outdir``.
+
+    Args:
+        communities: Community id -> gene list mapping (already filtered).
+        args: Parsed arguments; only the region-related flags are read.
+        outdir: Directory for the outputs.
+
+    Returns:
+        Process exit code (0 on success).
+    """
     import pandas as pd
 
     RNAcola, location_enrichment = load_rnacola()
 
-    try:
-        communities = read_communities(args.communities)
-    except ValueError as exc:
-        LOGGER.error("%s", exc)
-        return 2
-
     if not communities:
-        LOGGER.error("the community file contains no genes.")
+        LOGGER.error("the community mapping is empty; nothing to enrich.")
         return 1
 
     gene_loc_path = Path(args.gene_loc)
@@ -1155,7 +1304,6 @@ def cmd_local_annotate(args: argparse.Namespace) -> int:
 
     LOGGER.info("%d localization regions: %s", len(region_columns), region_columns)
 
-    outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
     all_rows = []
@@ -1258,100 +1406,16 @@ def cmd_local_annotate(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------
-# Subcommand E: lscore (optional)
+# Subcommand E: autorun (full pipeline)
 # ---------------------------------------------------------------------
 
 
-def cmd_lscore(args: argparse.Namespace) -> int:
-    """Run ``rnacola lscore``: compute single-cell gene localization scores from a zarr."""
-    RNAcola, _ = load_rnacola()
+def cmd_autorun(args: argparse.Namespace) -> int:
+    """Run ``rnacola autorun``: chain clscore -> community -> annotate.
 
-    try:
-        from spatialdata import read_zarr
-    except ImportError:
-        LOGGER.error("lscore requires spatialdata; please run: pip install spatialdata")
-        return 2
-
-    zarr_path = Path(args.zarr)
-    if not zarr_path.exists():
-        LOGGER.error("zarr directory does not exist: %s", zarr_path)
-        return 2
-
-    LOGGER.info("reading zarr: %s", zarr_path)
-    sdata = read_zarr(str(zarr_path))
-
-    rdata = RNAcola(
-        images=sdata.images,
-        labels=sdata.labels,
-        points=sdata.points,
-        shapes=sdata.shapes,
-        tables=sdata.tables,
-    )
-
-    # 1. Determine which cells to score
-    if args.cell_ids:
-        cell_ids = [str(value) for value in args.cell_ids]
-    else:
-        if args.shapes not in rdata.shapes:
-            LOGGER.error(
-                "%r does not exist in shapes; available: %s",
-                args.shapes,
-                list(rdata.shapes),
-            )
-            return 2
-        boundaries = rdata.shapes[args.shapes]
-        column = (
-            "cell_id" if "cell_id" in boundaries.columns else boundaries.columns[0]
-        )
-        cell_ids = [
-            str(value) for value in boundaries[column].tolist()[: args.n_cells]
-        ]
-
-    if not cell_ids:
-        LOGGER.error("no cells to score.")
-        return 1
-
-    LOGGER.info("computing lscore for %d cells...", len(cell_ids))
-
-    try:
-        adata = rdata.compute_cell_lscore(
-            cell_ids,
-            points_elements=args.points,
-            element_name=args.element_name,
-            region=args.region,
-            cell_col=args.cell_col,
-            gene_col=args.gene_col,
-            x_col=args.x_col,
-            y_col=args.y_col,
-            num_workers=args.n_workers,
-        )
-    except Exception as exc:  # noqa: BLE001
-        LOGGER.error("localization scoring failed: %s", exc)
-        return 1
-
-    outdir = Path(args.outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-    output = outdir / f"{args.element_name}.h5ad"
-
-    adata.write_h5ad(output)
-    LOGGER.info(
-        "lscore finished: %s (%d cells x %d genes)",
-        output,
-        adata.n_obs,
-        adata.n_vars,
-    )
-    return 0
-
-
-# ---------------------------------------------------------------------
-# Subcommand F: run
-# ---------------------------------------------------------------------
-
-
-def cmd_run(args: argparse.Namespace) -> int:
-    """Run ``rnacola run``: chain clscore -> community -> go -> local.
-
-    Stops if any stage fails, naming the failed stage in the log.
+    ``community`` also performs the region enrichment when ``--gene-loc`` is
+    given, so there are three stages instead of four. Stops if any required
+    stage fails, naming the failed stage in the log.
     """
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1362,14 +1426,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         else outdir / "pair.result.tsv"
     )
 
-    # Stage 1
-    LOGGER.info("=== stage 1/4: clscore ===")
+    # ---- Stage 1: clscore ----
+    LOGGER.info("=== stage 1/3: clscore ===")
     clscore_args = argparse.Namespace(
         input=args.input,
         output=str(clscore_output),
         backend=args.backend,
         clscore_script=args.clscore_script,
-        release_dir=None,
+        release_dir=args.release_dir,
         tile_size=args.tile_size,
         max_radius=args.max_radius,
         radius_step=args.radius_step,
@@ -1403,8 +1467,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         LOGGER.error("stage 1 (clscore) failed with exit code %d.", status)
         return status
 
-    # Stage 2
-    LOGGER.info("=== stage 2/4: community ===")
+    # ---- Stage 2: community (+ region enrichment when --gene-loc is given) ----
+    LOGGER.info("=== stage 2/3: community ===")
     community_args = argparse.Namespace(
         clscore=str(clscore_output),
         outdir=str(outdir),
@@ -1412,6 +1476,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         resolution=args.resolution,
         random_seed=args.random_seed,
         min_community_size=args.min_community_size,
+        gene_loc=args.gene_loc,
+        target_value=args.target_value,
+        alternative=args.alternative,
+        fdr_method=args.fdr_method,
+        cmap=args.cmap,
+        figsize=args.local_figsize,
+        dpi=args.dpi,
     )
     status = cmd_community(community_args)
     if status != 0:
@@ -1420,14 +1491,14 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     communities_path = outdir / "communities.tsv"
 
-    # Stage 3
+    # ---- Stage 3: annotate (optional, needs a DAVID email) ----
     if args.email:
-        LOGGER.info("=== stage 3/4: go-annotate ===")
-        go_args = argparse.Namespace(
+        LOGGER.info("=== stage 3/3: annotate ===")
+        annotate_args = argparse.Namespace(
             communities=str(communities_path),
             gene_list=None,
             community=args.community,
-            ensg_map=args.ensg_map,
+            gtf=args.gtf,
             email=args.email,
             gene_id_type=args.gene_id_type,
             categories=args.categories,
@@ -1439,32 +1510,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             figsize=args.go_figsize,
             outdir=str(outdir),
         )
-        status = cmd_go_annotate(go_args)
+        status = cmd_annotate(annotate_args)
         if status != 0:
-            LOGGER.warning("stage 3 (go-annotate) returned %d; continuing with later stages.", status)
+            LOGGER.warning(
+                "stage 3 (annotate) returned %d; the earlier stages already finished.", status
+            )
     else:
-        LOGGER.warning("--email not provided; skipping stage 3 (go-annotate).")
-
-    # Stage 4
-    if args.gene_loc:
-        LOGGER.info("=== stage 4/4: local-annotate ===")
-        local_args = argparse.Namespace(
-            communities=str(communities_path),
-            gene_loc=args.gene_loc,
-            target_value=args.target_value,
-            alternative=args.alternative,
-            fdr_method=args.fdr_method,
-            cmap=args.cmap,
-            figsize=args.local_figsize,
-            dpi=args.dpi,
-            outdir=str(outdir),
-        )
-        status = cmd_local_annotate(local_args)
-        if status != 0:
-            LOGGER.error("stage 4 (local-annotate) failed with exit code %d.", status)
-            return status
-    else:
-        LOGGER.warning("--gene-loc not provided; skipping stage 4 (local-annotate).")
+        LOGGER.warning("--email not provided; skipping stage 3 (annotate).")
 
     LOGGER.info("all stages finished; results directory: %s", outdir)
     return 0
@@ -1557,8 +1609,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rnacola",
         description=(
-            "RNAcola v4 integrated command line: input inspection + Stage 1 colocalization + "
-            "Stage 2 community detection, GO enrichment and subcellular region enrichment. Pure Python."
+            "RNAcola v6 integrated command line: input inspection, Stage 1 colocalization "
+            "(C-accelerated), community detection with subcellular-region enrichment, and "
+            "DAVID GO annotation."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -1567,9 +1620,11 @@ def build_parser() -> argparse.ArgumentParser:
             "  rnacola clscore -i sample.zarr -o pair.result.tsv \\\n"
             "      --points-table transcripts --gene-col feature_name \\\n"
             "      --x-col x --y-col y --celltype-col cell_type\n"
-            "  rnacola community -i pair.result.tsv -o ./out\n"
-            "  rnacola go-annotate -c ./out/communities.tsv -o ./out --email you@example.com\n"
-            "  rnacola local-annotate -c ./out/communities.tsv --gene-loc gene_loc.csv -o ./out\n"
+            "  rnacola community -i pair.result.tsv -o ./out --gene-loc gene_loc.csv\n"
+            "  rnacola annotate -c ./out/communities.tsv -o ./out --email you@example.com\n"
+            "\n"
+            "Or the whole chain at once:\n"
+            "  rnacola autorun -i sample.zarr -o ./out --email you@example.com\n"
         ),
     )
     parser.add_argument(
@@ -1743,9 +1798,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     clscore.add_argument(
         "--backend",
-        default="python",
-        choices=["python"],
-        help="Stage 1 implementation (v4 is pure Python, only python is supported).",
+        default="auto",
+        choices=["auto", "c", "python"],
+        help=(
+            "Stage 1 implementation: auto (default) uses release/rnacola-c when "
+            "available and falls back to Python; c requires the C binary; "
+            "python forces script/cal_clscore.py."
+        ),
     )
     clscore.add_argument(
         "--clscore-script",
@@ -1755,24 +1814,30 @@ def build_parser() -> argparse.ArgumentParser:
     clscore.add_argument(
         "--release-dir",
         default=None,
-        help="(unused in v4; kept for compatibility with old scripts).",
+        help="Directory containing the rnacola-c binary (default: release/ in the package).",
     )
     _add_log_level(clscore)
     clscore.set_defaults(func=cmd_clscore)
 
-    # ---------------- community ----------------
+    # ---------------- community (Leiden + region enrichment) ----------------
     community = subparsers.add_parser(
         "community",
-        help="Stage 2-1: build the colocalization network and cluster communities with Leiden",
+        help="Stage 2: build the colocalization network, detect communities and enrich them",
         description=(
             "Read Stage 1's TSV, build a graph by p-value threshold, cluster communities "
-            "with Leiden, and export communities.tsv, the community edge table and a summary."
+            "with Leiden, and export communities.tsv, the per-community edge table and a "
+            "summary. When --gene-loc is given, the subcellular-region Fisher enrichment "
+            "runs in the same command (local_enrichment.tsv + heatmap), replacing the "
+            "separate local-annotate step of earlier versions."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Example:\n"
+            "Example (communities only):\n"
             "  rnacola community -i pair.result.tsv -o ./out \\\n"
-            "      --pval-threshold 0.05 --resolution 1.0 --random-seed 42\n"
+            "      --pval-threshold 0.05 --resolution 1.0 --random-seed 42\n\n"
+            "Example (communities + region enrichment):\n"
+            "  rnacola community -i pair.result.tsv -o ./out \\\n"
+            "      --gene-loc gene_loc.csv --alternative greater\n"
         ),
     )
     community.add_argument("-i", "--clscore", required=True, help="TSV output from Stage 1.")
@@ -1792,107 +1857,31 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Minimum genes per community; smaller ones are dropped with a warning (default 1).",
     )
-    community.set_defaults(func=cmd_community)
-
-    # ---------------- go-annotate ----------------
-    go = subparsers.add_parser(
-        "go-annotate",
-        help="Stage 2-2: DAVID GO functional enrichment on community genes",
-        description=(
-            "Map each community's gene symbols to ENSG, submit to DAVID, "
-            "and output a GO table and bar plot per community plus a summary table."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "Example:\n"
-            "  rnacola go-annotate -c ./out/communities.tsv -o ./out \\\n"
-            "      --email you@example.com --community 1\n\n"
-            "  Or give a gene list directly:\n"
-            "  rnacola go-annotate --gene-list genes.txt -o ./out \\\n"
-            "      --email you@example.com\n"
+    community.add_argument(
+        "--gene-loc",
+        default=None,
+        help=(
+            "Localization marker table CSV (gene column + several region columns). "
+            "When given, the region Fisher enrichment runs right after the communities are written."
         ),
     )
-    go.add_argument("-c", "--communities", default=None, help="Path to communities.tsv.")
-    go.add_argument(
-        "--gene-list", default=None, help="One-gene-per-line list file (alternative to -c)."
-    )
-    go.add_argument(
-        "--community",
-        default="all",
-        help="Communities to analyze: all or comma-separated ids (default all).",
-    )
-    go.add_argument(
-        "--ensg-map", default=DEFAULT_ENSG_MAP, help="Path to the symbol -> ENSG mapping table."
-    )
-    go.add_argument("--email", required=True, help="Registered DAVID email.")
-    go.add_argument(
-        "--gene-id-type", default="ENSEMBL_GENE_ID", help="DAVID gene ID type."
-    )
-    go.add_argument(
-        "--categories",
-        default="GOTERM_BP_DIRECT,GOTERM_CC_DIRECT,GOTERM_MF_DIRECT",
-        help="DAVID category string (default: three GO DIRECT groups).",
-    )
-    go.add_argument(
-        "--pval-threshold", type=float, default=0.1, help="DAVID p-value threshold (default 0.1)."
-    )
-    go.add_argument(
-        "--min-gene-count", type=int, default=2, help="Minimum genes per term (default 2)."
-    )
-    go.add_argument(
-        "--top-n", type=int, default=10, help="Number of terms shown in the plot (default 10)."
-    )
-    go.add_argument(
-        "--timeout", type=int, default=120, help="SOAP timeout in seconds (default 120)."
-    )
-    go.add_argument("--color", default="aquamarine", help="GO bar plot color.")
-    go.add_argument(
-        "--figsize",
-        nargs=2,
-        type=float,
-        default=[7.0, 3.0],
-        metavar=("W", "H"),
-        help="GO plot size (default 7 3).",
-    )
-    _add_common_output(go)
-    go.set_defaults(func=cmd_go_annotate)
-
-    # ---------------- local-annotate ----------------
-    local = subparsers.add_parser(
-        "local-annotate",
-        help="Stage 2-3: Fisher enrichment of communities x subcellular regions",
-        description=(
-            "Apply Fisher's exact test to each subcellular region of each community "
-            "using the localization marker table, and output the full long statistics table and heatmap."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "Example:\n"
-            "  rnacola local-annotate -c ./out/communities.tsv \\\n"
-            "      --gene-loc gene_loc.csv -o ./out\n"
-        ),
-    )
-    local.add_argument("-c", "--communities", required=True, help="Path to communities.tsv.")
-    local.add_argument(
-        "--gene-loc", required=True, help="APEX localization marker table CSV (must contain a gene column)."
-    )
-    local.add_argument(
+    community.add_argument(
         "--target-value",
         type=float,
         default=1,
         help="Value in a localization column meaning 'belongs to this region' (default 1).",
     )
-    local.add_argument(
+    community.add_argument(
         "--alternative",
         default="greater",
         choices=["greater", "less", "two-sided"],
         help="Fisher test alternative hypothesis (default greater).",
     )
-    local.add_argument(
+    community.add_argument(
         "--fdr-method", default="fdr_bh", help="Multiple testing correction method (default fdr_bh)."
     )
-    local.add_argument("--cmap", default="Reds", help="Heatmap colormap (default Reds).")
-    local.add_argument(
+    community.add_argument("--cmap", default="Reds", help="Heatmap colormap (default Reds).")
+    community.add_argument(
         "--figsize",
         nargs=2,
         type=float,
@@ -1900,68 +1889,93 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("W", "H"),
         help="Heatmap size (default 5 6).",
     )
-    local.add_argument("--dpi", type=int, default=300, help="Heatmap DPI (default 300).")
-    _add_common_output(local)
-    local.set_defaults(func=cmd_local_annotate)
+    community.add_argument("--dpi", type=int, default=300, help="Heatmap DPI (default 300).")
+    community.set_defaults(func=cmd_community)
 
-    # ---------------- lscore ----------------
-    lscore = subparsers.add_parser(
-        "lscore",
-        help="Optional: compute single-cell gene localization scores from a zarr (requires spatialdata)",
+    # ---------------- annotate (DAVID GO) ----------------
+    annotate = subparsers.add_parser(
+        "annotate",
+        help="Stage 3: DAVID GO functional enrichment on community genes",
         description=(
-            "Read a SpatialData zarr, compute gene localization scores for the given cells, "
-            "and save results as CSV."
+            "Map each community's gene symbols to ENSG, submit to DAVID, "
+            "and output a GO table and bar plot per community plus a summary table. "
+            "This is the former `go-annotate` command under a shorter name."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
-            "  rnacola lscore --zarr sample.zarr -o ./out \\\n"
-            "      --points transcripts --shapes cell_boundaries --n-cells 10\n"
+            "  rnacola annotate -c ./out/communities.tsv -o ./out \\\n"
+            "      --email you@example.com --community 1\n\n"
+            "  Or give a gene list directly:\n"
+            "  rnacola annotate --gene-list genes.txt -o ./out \\\n"
+            "      --email you@example.com\n"
         ),
     )
-    lscore.add_argument("--zarr", required=True, help="SpatialData zarr directory.")
-    _add_common_output(lscore)
-    lscore.add_argument(
-        "--points", default="transcripts", help="points element name (default transcripts)."
+    annotate.add_argument("-c", "--communities", default=None, help="Path to communities.tsv.")
+    annotate.add_argument(
+        "--gene-list", default=None, help="One-gene-per-line list file (alternative to -c)."
     )
-    lscore.add_argument(
-        "--shapes",
-        default="cell_boundaries",
-        help="shapes element name used to get cell_id (default cell_boundaries).",
+    annotate.add_argument(
+        "--community",
+        default="all",
+        help="Communities to analyze: all or comma-separated ids (default all).",
     )
-    lscore.add_argument(
-        "--cell-ids", nargs="*", default=None, help="Explicit list of cell IDs."
+    annotate.add_argument(
+        "--gtf",
+        default=DEFAULT_GTF,
+        help=(
+            "GTF/GFF annotation used to map gene_name to Ensembl gene id "
+            "(the gene_name -> gene_id mapping is read from the `gene` feature lines). "
+            "Supports plain or gzipped files."
+        ),
     )
-    lscore.add_argument(
-        "--n-cells", type=int, default=10, help="Take the first N when cell-ids is not given (default 10)."
+    annotate.add_argument("--email", required=True, help="Registered DAVID email.")
+    annotate.add_argument(
+        "--gene-id-type", default="ENSEMBL_GENE_ID", help="DAVID gene ID type."
     )
-    lscore.add_argument(
-        "--element-name", default="gene_loc", help="Result table name (default gene_loc)."
+    annotate.add_argument(
+        "--categories",
+        default="GOTERM_BP_DIRECT,GOTERM_CC_DIRECT,GOTERM_MF_DIRECT",
+        help="DAVID category string (default: three GO DIRECT groups).",
     )
-    lscore.add_argument(
-        "--region", default="cell_boundaries", help="shapes element name the results relate to."
+    annotate.add_argument(
+        "--pval-threshold", type=float, default=0.1, help="DAVID p-value threshold (default 0.1)."
     )
-    lscore.add_argument(
-        "--cell-col", default="cell_id", help="cell ID column name."
+    annotate.add_argument(
+        "--min-gene-count", type=int, default=2, help="Minimum genes per term (default 2)."
     )
-    lscore.add_argument("--gene-col", default="feature_name", help="Gene column name.")
-    lscore.add_argument("--x-col", default="x", help="x column name.")
-    lscore.add_argument("--y-col", default="y", help="y column name.")
-    lscore.add_argument("--n-workers", type=int, default=32, help="Number of worker processes.")
-    lscore.set_defaults(func=cmd_lscore)
+    annotate.add_argument(
+        "--top-n", type=int, default=10, help="Number of terms shown in the plot (default 10)."
+    )
+    annotate.add_argument(
+        "--timeout", type=int, default=120, help="SOAP timeout in seconds (default 120)."
+    )
+    annotate.add_argument("--color", default="aquamarine", help="GO bar plot color.")
+    annotate.add_argument(
+        "--figsize",
+        nargs=2,
+        type=float,
+        default=[7.0, 3.0],
+        metavar=("W", "H"),
+        help="GO plot size (default 7 3).",
+    )
+    _add_common_output(annotate)
+    annotate.set_defaults(func=cmd_annotate)
 
-    # ---------------- run ----------------
+    # ---------------- autorun ----------------
     run = subparsers.add_parser(
-        "run",
-        help="Chain clscore -> community -> go -> local in one command",
+        "autorun",
+        help="Chain clscore -> community -> annotate in one command",
         description=(
-            "Run the four stages in order. Stop on any stage failure and name the failed stage; "
-            "skip GO when --email is missing, and skip region enrichment when --gene-loc is missing."
+            "Run the three stages in order (the former `run` command). Stop on any "
+            "stage failure and name the failed stage. "
+            "Region enrichment runs inside `community` when --gene-loc is given; "
+            "GO enrichment is skipped when --email is missing."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example (zarr input):\n"
-            "  rnacola run -i sample.zarr -o ./out \\\n"
+            "  rnacola autorun -i sample.zarr -o ./out \\\n"
             "      --points-table transcripts --gene-col feature_name \\\n"
             "      --x-col x --y-col y --celltype-col cell_type \\\n"
             "      --cell-id-col cell_id --celltype-table table \\\n"
@@ -1979,9 +1993,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stage 1 output path (default <outdir>/pair.result.tsv).",
     )
     run.add_argument(
-        "--backend", default="python", choices=["python"], help="Stage 1 implementation."
+        "--backend",
+        default="auto",
+        choices=["auto", "c", "python"],
+        help="Stage 1 implementation: auto / c / python (default auto).",
     )
     run.add_argument("--clscore-script", default=None, help="Path to cal_clscore.py.")
+    run.add_argument(
+        "--release-dir",
+        default=None,
+        help="Directory containing the rnacola-c binary (default: release/ in the package).",
+    )
     run.add_argument("--tile-size", type=int, default=100, help="Spatial tile size.")
     run.add_argument("--max-radius", type=float, default=2.0, help="Max radius.")
     run.add_argument("--radius-step", type=float, default=0.2, help="Radius step.")
@@ -2010,7 +2032,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     run.add_argument("--email", default=None, help="Registered DAVID email (omit to skip GO).")
     run.add_argument(
-        "--ensg-map", default=DEFAULT_ENSG_MAP, help="Path to the symbol -> ENSG mapping table."
+        "--gtf",
+        default=DEFAULT_GTF,
+        help=(
+            "GTF/GFF annotation used to map gene_name to Ensembl gene id "
+            "(used by the annotate stage). Supports plain or gzipped files."
+        ),
     )
     run.add_argument(
         "--community", default="all", help="Communities to analyze: all or comma-separated ids."
@@ -2035,7 +2062,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="GO plot size.",
     )
 
-    run.add_argument("--gene-loc", default=None, help="Localization table (omit to skip region enrichment).")
+    run.add_argument(
+        "--gene-loc",
+        default=None,
+        help="Localization table (omit to skip the region enrichment inside `community`).",
+    )
     run.add_argument("--target-value", type=float, default=1, help="Target value in localization columns.")
     run.add_argument(
         "--alternative",
@@ -2050,7 +2081,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Heatmap size.",
     )
     run.add_argument("--dpi", type=int, default=300, help="Heatmap DPI.")
-    run.set_defaults(func=cmd_run)
+    run.set_defaults(func=cmd_autorun)
+
+    # ---------------- gui ----------------
+    from .gui import add_gui_parser
+
+    add_gui_parser(subparsers)
 
     return parser
 

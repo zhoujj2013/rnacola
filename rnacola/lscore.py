@@ -20,7 +20,8 @@ import numpy as np
 # minisom and scikit-learn are not actually used in this module (they used to
 # be top-level imports). Switched to lazy imports (PEP 562 module __getattr__)
 # so rnacola can be imported without minisom, without affecting the CLI
-# community / local-annotate subcommands; MiniSom / TruncatedSVD are imported
+# community subcommand (which now also covers the former local-annotate
+# region enrichment); MiniSom / TruncatedSVD are imported
 # only when actually accessed, with an install hint if missing.
 _LAZY_IMPORTS = {
     "MiniSom": ("minisom", "pip install minisom"),

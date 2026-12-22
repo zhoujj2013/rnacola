@@ -12,5 +12,5 @@
  */
 
 #define main clscore_main
-#include "../clscore.c"
+#include "clscore.c"
 #undef main

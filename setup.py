@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="RNAloc",
-    version="0.4.0",
+    version="0.6.0",
     author="linyusen, Jiajian Zhou",
     author_email="linyusen1688@gmail.com",
     description="Spatial RNA colocalization analysis utilities",
@@ -37,6 +37,9 @@ setup(
         "tqdm",
     ],
     extras_require={
+        "gui": [
+            "dash",
+        ],
         "dev": [
             "pytest",
             "black",

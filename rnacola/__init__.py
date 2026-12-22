@@ -1,4 +1,4 @@
-"""RNAcola v4: subcellular RNA colocalization analysis.
+"""RNAcola v6: subcellular RNA colocalization analysis.
 
 Public API (usable directly in Jupyter)::
 
@@ -9,12 +9,26 @@ Public API (usable directly in Jupyter)::
     from rnacola import render_suggestions           # suggestions section only
     from rnacola import prepare_stage1_input         # TSV/zarr -> 6-column CSV
 
-v4 only *adds* APIs compared with v3; existing signatures are kept, so old
-notebooks need no changes.
+v6 keeps the public API of v5 unchanged.  On the command-line side it differs:
+
+* ``rnacola-c`` (the C binary) implements **only** ``clscore``;
+* ``community`` now also performs the subcellular-region enrichment that used
+  to be a separate ``local-annotate`` step (pass ``--gene-loc``);
+* ``go-annotate`` was renamed to ``annotate``.
+
+Import cost
+-----------
+``RNAcola`` / ``location_enrichment`` live in :mod:`rnacola.rnacola`, which
+pulls in anndata / spatialdata / scanpy / dask.  Those are imported **lazily**
+(PEP 562 module ``__getattr__``) so that light entry points -- ``rnacola
+check``, ``rnacola gui`` -- start instantly and keep working even when the
+heavy optional stack is missing.  ``from rnacola import RNAcola`` behaves
+exactly as before.
 """
 
 import sys
 import types
+import warnings
 
 from ._version import __version__
 
@@ -46,24 +60,43 @@ def _install_suds_stub() -> None:
     sys.modules.setdefault("suds.client", client_module)
 
 
-try:
-    import warnings as _warnings
-
-    # Importing rnacola pulls in spatialdata / scanpy / dask, which print a batch
-    # of unrelated deprecation warnings. Mute them only during package import and
-    # restore the caller's warnings settings right afterwards, so user code is
-    # unaffected.
-    with _warnings.catch_warnings():
-        _warnings.simplefilter("ignore")
-        from .rnacola import RNAcola, location_enrichment
-except ImportError as _exc:
-    if getattr(_exc, "name", "") == "suds" or "suds" in str(_exc):
-        _install_suds_stub()
-        with _warnings.catch_warnings():
-            _warnings.simplefilter("ignore")
+def _load_core():
+    """Import the heavy core module once and cache its public names."""
+    try:
+        # Importing rnacola.rnacola pulls in spatialdata / scanpy / dask, which
+        # print a batch of unrelated deprecation warnings. Mute them only
+        # during the import and restore the caller's settings right after.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
             from .rnacola import RNAcola, location_enrichment
-    else:
-        raise
+    except ImportError as exc:
+        if getattr(exc, "name", "") == "suds" or "suds" in str(exc):
+            _install_suds_stub()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                from .rnacola import RNAcola, location_enrichment
+        else:
+            raise
+
+    globals()["RNAcola"] = RNAcola
+    globals()["location_enrichment"] = location_enrichment
+    return RNAcola, location_enrichment
+
+
+_CORE_ATTRS = ("RNAcola", "location_enrichment")
+
+
+def __getattr__(name: str):
+    """Lazy attribute access for the heavy core API (PEP 562)."""
+    if name in _CORE_ATTRS:
+        _load_core()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(list(globals()) + list(__all__)))
+
 
 # Lightweight helpers: no spatialdata dependency, zero-cost import, handy in scripts
 from .metadata import inspect_any, render_report, render_suggestions, write_json  # noqa: E402

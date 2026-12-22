@@ -372,12 +372,15 @@ def suggest_for_tabular(
 
     if role == "communities":
         suggestions["next"] = (
-            "rnacola go-annotate -c <this file> -o ./out --email you@example.com"
+            "rnacola annotate -c <this file> -o ./out --email you@example.com"
         )
         return suggestions
 
     if role == "local_enrichment":
-        suggestions["next"] = "this file is the output of local-annotate and needs no further input."
+        suggestions["next"] = (
+            "this file is produced by the region-enrichment step of "
+            "`rnacola community --gene-loc ...` and needs no further input."
+        )
         return suggestions
 
     if role == "transcripts":
@@ -411,7 +414,7 @@ def suggest_for_tabular(
         suggestions["gene_col"] = _pick_column(header, ("gene",))
         suggestions["region_columns"] = region_columns
         suggestions["next"] = (
-            "rnacola local-annotate -c ./out/communities.tsv "
+            "rnacola community -c ./out/communities.tsv "
             "--gene-loc <this file> -o ./out"
         )
         return suggestions
